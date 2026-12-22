@@ -195,57 +195,220 @@ export function cleanFileTitle(fileName: string): string {
   return fileName.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ').trim() || 'Untitled Flipbook';
 }
 
+export interface PageLayoutInfo {
+  aspectRatio: number;
+  isWide: boolean;
+  /** Normalized vertical bounds [0..1] of non-blank content (strips baked-in white letterbox bars). */
+  cropTop: number;
+  cropBottom: number;
+}
+
 export interface RenderPageOptions {
   targetWidth: number;
   targetHeight: number;
   dpr?: number;
+  zoom?: number;
+  cropHalf?: 'left' | 'right';
+  cropTop?: number;
+  cropBottom?: number;
   background?: string;
   signal?: AbortSignal;
 }
 
+const MAX_CANVAS_EDGE = 4096;
+
 /**
- * Renders a PDF page onto a canvas with high-DPI support and clean cancellation.
+ * Inspects a tiny offscreen render to detect baked-in white top/bottom letterbox bars
+ * (common in comic PDFs where a wide double-page spread is placed inside a portrait page).
+ */
+async function detectLetterboxedWideContent(
+  doc: PDFDocumentProxy,
+  pageNumber: number,
+  pageRatio: number
+): Promise<{ isWide: boolean; cropTop: number; cropBottom: number }> {
+  const page = await doc.getPage(pageNumber);
+  const vp1 = page.getViewport({ scale: 1 });
+  const sampleW = 96;
+  const scale = sampleW / Math.max(1, vp1.width);
+  const vp = page.getViewport({ scale });
+  const w = Math.max(1, Math.floor(vp.width));
+  const h = Math.max(1, Math.floor(vp.height));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) {
+    return { isWide: pageRatio > 1.15, cropTop: 0, cropBottom: 1 };
+  }
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, w, h);
+  await page.render({ canvasContext: ctx, viewport: vp }).promise;
+
+  const { data } = ctx.getImageData(0, 0, w, h);
+  releaseCanvas(canvas);
+
+  const isRowBlank = (y: number): boolean => {
+    let nonWhite = 0;
+    const rowOffset = y * w * 4;
+    for (let x = 0; x < w; x++) {
+      const idx = rowOffset + x * 4;
+      const r = data[idx];
+      const g = data[idx + 1];
+      const b = data[idx + 2];
+      if (r < 242 || g < 242 || b < 242) {
+        nonWhite++;
+      }
+    }
+    // Allow tiny scan speckle (< 2% of row width)
+    return nonWhite / w < 0.02;
+  };
+
+  let top = 0;
+  while (top < h && isRowBlank(top)) top++;
+
+  let bottom = h - 1;
+  while (bottom > top && isRowBlank(bottom)) bottom--;
+
+  if (bottom <= top) {
+    return { isWide: pageRatio > 1.15, cropTop: 0, cropBottom: 1 };
+  }
+
+  const topFrac = top / h;
+  const bottomBlankFrac = (h - 1 - bottom) / h;
+  const contentHeightFrac = (bottom - top + 1) / h;
+  const contentRatio = pageRatio / Math.max(0.1, contentHeightFrac);
+
+  // Trigger only when clearly letterboxed top & bottom AND resulting artwork is landscape
+  if (topFrac >= 0.12 && bottomBlankFrac >= 0.12 && contentRatio > 1.15) {
+    const pad = 0.01;
+    return {
+      isWide: true,
+      cropTop: Math.max(0, topFrac - pad),
+      cropBottom: Math.min(1, (bottom + 1) / h + pad),
+    };
+  }
+
+  return { isWide: pageRatio > 1.15, cropTop: 0, cropBottom: 1 };
+}
+
+/**
+ * Reads every page's aspect ratio and detects both native landscape spreads
+ * and letterboxed wide spreads embedded inside portrait PDF pages.
+ */
+export async function getPageLayoutInfos(
+  doc: PDFDocumentProxy,
+  baseAspectRatio: number
+): Promise<PageLayoutInfo[]> {
+  const infos: PageLayoutInfo[] = [];
+  for (let i = 1; i <= doc.numPages; i++) {
+    try {
+      const page = await doc.getPage(i);
+      const vp = page.getViewport({ scale: 1 });
+      const ratio = vp.height > 0 ? vp.width / vp.height : 0.707;
+
+      if (ratio > 1.15 || ratio > baseAspectRatio * 1.35) {
+        infos.push({ aspectRatio: ratio, isWide: true, cropTop: 0, cropBottom: 1 });
+      } else {
+        const detected = await detectLetterboxedWideContent(doc, i, ratio);
+        infos.push({
+          aspectRatio: ratio,
+          isWide: detected.isWide,
+          cropTop: detected.cropTop,
+          cropBottom: detected.cropBottom,
+        });
+      }
+    } catch {
+      infos.push({ aspectRatio: 0.707, isWide: false, cropTop: 0, cropBottom: 1 });
+    }
+  }
+  return infos;
+}
+
+/**
+ * Renders a PDF page (or one seamless half of a wide spread) onto a canvas
+ * at full DPR × zoom resolution (capped cleanly to stay within browser limits).
  */
 export async function renderPageToCanvas(
   doc: PDFDocumentProxy,
   pageNumber: number,
   canvas: HTMLCanvasElement,
   options: RenderPageOptions
-): Promise<void> {
-  const { targetWidth, targetHeight, dpr = window.devicePixelRatio || 1, background = '#ffffff', signal } = options;
-  if (signal?.aborted) return;
+): Promise<number> {
+  const {
+    targetWidth,
+    targetHeight,
+    dpr = window.devicePixelRatio || 1,
+    zoom = 1,
+    cropHalf,
+    cropTop = 0,
+    cropBottom = 1,
+    background = '#ffffff',
+    signal,
+  } = options;
+  if (signal?.aborted) return 0;
 
   const page = await doc.getPage(pageNumber);
-  if (signal?.aborted) return;
+  if (signal?.aborted) return 0;
 
   const baseViewport = page.getViewport({ scale: 1 });
-  const clampedDpr = Math.min(Math.max(dpr, 1), 3);
-  const fitScale = Math.min(
-    (targetWidth * clampedDpr) / baseViewport.width,
-    (targetHeight * clampedDpr) / baseViewport.height
+  const baseW = Math.max(1, baseViewport.width);
+  const baseH = Math.max(1, baseViewport.height);
+  const safeTop = Math.max(0, Math.min(0.45, cropTop));
+  const safeBottom = Math.max(safeTop + 0.1, Math.min(1, cropBottom));
+  const contentH = baseH * (safeBottom - safeTop);
+
+  // Boost resolution smoothly when zoomed in so text & artwork stay crisp
+  const desiredScale = Math.min(Math.max(dpr, 1) * Math.max(1, zoom), 4.5);
+  const maxAllowedByEdge = Math.min(
+    MAX_CANVAS_EDGE / Math.max(1, targetWidth),
+    MAX_CANVAS_EDGE / Math.max(1, targetHeight)
   );
+  const effectiveDpr = Math.max(1, Math.min(desiredScale, maxAllowedByEdge));
+
+  const slotW = Math.max(1, Math.floor(targetWidth * effectiveDpr));
+  const slotH = Math.max(1, Math.floor(targetHeight * effectiveDpr));
+
+  const fitScale = cropHalf
+    ? Math.min((slotW * 2) / baseW, slotH / contentH)
+    : Math.min(slotW / baseW, slotH / baseH);
+
   const viewport = page.getViewport({ scale: Math.max(0.2, fitScale) });
 
-  const canvasW = Math.max(1, Math.floor(viewport.width));
-  const canvasH = Math.max(1, Math.floor(viewport.height));
+  // Render onto an offscreen canvas first when updating an already-drawn canvas to avoid flicker
+  const isSwap = canvas.width > 0 && canvas.height > 0;
+  const targetCanvas = isSwap ? document.createElement('canvas') : canvas;
+  const outW = cropHalf ? slotW : Math.max(1, Math.floor(viewport.width));
+  const outH = cropHalf ? slotH : Math.max(1, Math.floor(viewport.height));
 
-  if (canvas.width !== canvasW || canvas.height !== canvasH) {
-    canvas.width = canvasW;
-    canvas.height = canvasH;
+  if (targetCanvas.width !== outW || targetCanvas.height !== outH) {
+    targetCanvas.width = outW;
+    targetCanvas.height = outH;
   }
 
-  const ctx = canvas.getContext('2d', { alpha: false });
-  if (!ctx) return;
+  const ctx = targetCanvas.getContext('2d', { alpha: false });
+  if (!ctx) return 0;
 
   ctx.save();
   ctx.fillStyle = background;
-  ctx.fillRect(0, 0, canvasW, canvasH);
+  ctx.fillRect(0, 0, outW, outH);
   ctx.restore();
 
-  const renderTask: RenderTask = page.render({
+  const renderParams: Parameters<typeof page.render>[0] = {
     canvasContext: ctx,
     viewport,
-  });
+  };
+
+  if (cropHalf) {
+    const scaledContentH = contentH * fitScale;
+    const fullOffsetX = (slotW * 2 - viewport.width) / 2;
+    const offsetY = (slotH - scaledContentH) / 2 - safeTop * viewport.height;
+    const tx = cropHalf === 'left' ? fullOffsetX : fullOffsetX - slotW;
+    renderParams.transform = [1, 0, 0, 1, tx, offsetY];
+  }
+
+  const renderTask: RenderTask = page.render(renderParams);
 
   const onAbort = () => {
     try {
@@ -258,6 +421,14 @@ export async function renderPageToCanvas(
 
   try {
     await renderTask.promise;
+    if (isSwap && !signal?.aborted) {
+      if (canvas.width !== outW || canvas.height !== outH) {
+        canvas.width = outW;
+        canvas.height = outH;
+      }
+      const dstCtx = canvas.getContext('2d', { alpha: false });
+      dstCtx?.drawImage(targetCanvas, 0, 0);
+    }
   } catch (err) {
     const isCancelled =
       signal?.aborted ||
@@ -267,7 +438,12 @@ export async function renderPageToCanvas(
     }
   } finally {
     signal?.removeEventListener('abort', onAbort);
+    if (isSwap) {
+      releaseCanvas(targetCanvas);
+    }
   }
+
+  return effectiveDpr;
 }
 
 export function releaseCanvas(canvas: HTMLCanvasElement | null | undefined): void {

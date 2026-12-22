@@ -3,12 +3,18 @@ import React, {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useMemo,
   useRef,
   useState,
 } from 'react';
 import { PageFlip } from 'page-flip';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
-import { releaseCanvas, renderPageToCanvas } from '../pdfEngine';
+import {
+  getPageLayoutInfos,
+  releaseCanvas,
+  renderPageToCanvas,
+  type PageLayoutInfo,
+} from '../pdfEngine';
 import type { SpreadMode } from '../types';
 
 export interface FlipbookViewerHandle {
@@ -35,6 +41,62 @@ interface ComputedLayout {
   pageWidth: number;
   pageHeight: number;
   isDouble: boolean;
+}
+
+type BookSlot =
+  | { kind: 'full'; pdfPage: number }
+  | { kind: 'wide-left'; pdfPage: number; cropTop: number; cropBottom: number }
+  | { kind: 'wide-right'; pdfPage: number; cropTop: number; cropBottom: number }
+  | { kind: 'blank'; pdfPage: number };
+
+function buildBookSlots(
+  pageCount: number,
+  infos: PageLayoutInfo[],
+  isDouble: boolean
+): BookSlot[] {
+  const slots: BookSlot[] = [];
+
+  if (!isDouble) {
+    for (let p = 1; p <= pageCount; p++) {
+      slots.push({ kind: 'full', pdfPage: p });
+    }
+    return slots;
+  }
+
+  for (let p = 1; p <= pageCount; p++) {
+    const info = infos[p - 1];
+    const wide = Boolean(info?.isWide);
+
+    if (!wide) {
+      slots.push({ kind: 'full', pdfPage: p });
+    } else {
+      // In StPageFlip with showCover:true:
+      //   index 0 = front cover (right side solo)
+      //   odd index (1, 3, 5...) = LEFT side of spread
+      //   even index (2, 4, 6...) = RIGHT side of spread
+      // Ensure wide pages always begin on a LEFT slot so they span [L | R] seamlessly.
+      if (slots.length === 0) {
+        slots.push({ kind: 'blank', pdfPage: p });
+      } else if (slots.length % 2 === 0) {
+        const prevPdf = slots[slots.length - 1].pdfPage;
+        slots.push({ kind: 'blank', pdfPage: prevPdf });
+      }
+      slots.push({
+        kind: 'wide-left',
+        pdfPage: p,
+        cropTop: info.cropTop,
+        cropBottom: info.cropBottom,
+      });
+      slots.push({
+        kind: 'wide-right',
+        pdfPage: p,
+        cropTop: info.cropTop,
+        cropBottom: info.cropBottom,
+      });
+    }
+  }
+
+  return slots;
 }
 
 function computeLayout(
@@ -92,15 +154,56 @@ export const FlipbookViewer = forwardRef<FlipbookViewerHandle, FlipbookViewerPro
     const pageFlipRef = useRef<PageFlip | null>(null);
     const canvasesRef = useRef<Map<number, HTMLCanvasElement>>(new Map());
     const placeholdersRef = useRef<Map<number, HTMLDivElement>>(new Map());
-    const renderedRef = useRef<Set<number>>(new Set());
+    const renderedDprRef = useRef<Map<number, number>>(new Map());
     const renderControllersRef = useRef<Map<number, AbortController>>(new Map());
-    const currentPageRef = useRef<number>(Math.max(1, Math.min(pageCount, initialPage)));
+    const currentPdfPageRef = useRef<number>(Math.max(1, Math.min(pageCount, initialPage)));
+    const currentSlotRef = useRef<number>(0);
 
+    const [pageInfos, setPageInfos] = useState<PageLayoutInfo[]>([]);
     const [layout, setLayout] = useState<ComputedLayout>(() => ({
       pageWidth: 460,
       pageHeight: 620,
       isDouble: true,
     }));
+    const [debouncedZoom, setDebouncedZoom] = useState(zoom);
+
+    // Debounce zoom re-renders so rapid clicks stay instant
+    useEffect(() => {
+      const timer = window.setTimeout(() => {
+        setDebouncedZoom(zoom);
+      }, 140);
+      return () => window.clearTimeout(timer);
+    }, [zoom]);
+
+    // Scan per-page layout info (native landscape + letterboxed wide spreads)
+    useEffect(() => {
+      let cancelled = false;
+      setPageInfos([]);
+      void getPageLayoutInfos(doc, aspectRatio).then((infos) => {
+        if (!cancelled) {
+          setPageInfos(infos);
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }, [doc, aspectRatio]);
+
+    // Build smart virtual spread slots so wide double-page spreads span both halves cleanly
+    const slots = useMemo(
+      () => buildBookSlots(pageCount, pageInfos, layout.isDouble),
+      [pageCount, pageInfos, layout.isDouble]
+    );
+
+    const pdfPageToSlot = useMemo(() => {
+      const map = new Map<number, number>();
+      slots.forEach((slot, idx) => {
+        if (slot.kind !== 'blank' && !map.has(slot.pdfPage)) {
+          map.set(slot.pdfPage, idx);
+        }
+      });
+      return map;
+    }, [slots]);
 
     // Pan state when zoomed in
     const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -159,82 +262,120 @@ export const FlipbookViewer = forwardRef<FlipbookViewerHandle, FlipbookViewerPro
       onEffectiveDoubleChange(layout.isDouble);
     }, [layout.isDouble, onEffectiveDoubleChange]);
 
-    // Windowed high-DPI lazy page renderer
+    // Windowed high-DPI lazy slot renderer (boosts visible spread resolution when zoomed in)
     const syncWindow = useCallback(
-      (centerPage: number, targetW: number, targetH: number) => {
-        const renderMin = Math.max(1, centerPage - 3);
-        const renderMax = Math.min(pageCount, centerPage + 4);
-        const keepMin = Math.max(1, centerPage - 5);
-        const keepMax = Math.min(pageCount, centerPage + 6);
+      (centerSlot: number, targetW: number, targetH: number, zoomLevel: number) => {
+        const totalSlots = slots.length;
+        if (totalSlots === 0) return;
+
+        const renderMin = Math.max(0, centerSlot - 4);
+        const renderMax = Math.min(totalSlots - 1, centerSlot + 5);
+        const keepMin = Math.max(0, centerSlot - 6);
+        const keepMax = Math.min(totalSlots - 1, centerSlot + 7);
 
         // Unload distant canvases to keep RAM low on 100+ page PDFs
-        for (const [pageNum, ctrl] of renderControllersRef.current.entries()) {
-          if (pageNum < keepMin || pageNum > keepMax) {
+        for (const [slotIdx, ctrl] of renderControllersRef.current.entries()) {
+          if (slotIdx < keepMin || slotIdx > keepMax) {
             ctrl.abort();
-            renderControllersRef.current.delete(pageNum);
+            renderControllersRef.current.delete(slotIdx);
           }
         }
-        for (const pageNum of Array.from(renderedRef.current)) {
-          if (pageNum < keepMin || pageNum > keepMax) {
-            releaseCanvas(canvasesRef.current.get(pageNum));
-            renderedRef.current.delete(pageNum);
-            placeholdersRef.current.get(pageNum)?.classList.remove('hidden');
+        for (const slotIdx of Array.from(renderedDprRef.current.keys())) {
+          if (slotIdx < keepMin || slotIdx > keepMax) {
+            releaseCanvas(canvasesRef.current.get(slotIdx));
+            renderedDprRef.current.delete(slotIdx);
+            placeholdersRef.current.get(slotIdx)?.classList.remove('hidden');
           }
         }
 
-        // Prioritize center pages first, then buffer outward
+        const baseDpr = Math.max(1, window.devicePixelRatio || 1);
+
+        // Prioritize active spread first, then buffer outward
         const order: number[] = [];
-        for (let p = renderMin; p <= renderMax; p++) {
-          order.push(p);
+        for (let s = renderMin; s <= renderMax; s++) {
+          order.push(s);
         }
-        order.sort((a, b) => Math.abs(a - centerPage) - Math.abs(b - centerPage));
+        order.sort((a, b) => Math.abs(a - centerSlot) - Math.abs(b - centerSlot));
 
-        for (const pageNum of order) {
-          if (renderedRef.current.has(pageNum) || renderControllersRef.current.has(pageNum)) {
-            continue;
+        for (const slotIdx of order) {
+          const slot = slots[slotIdx];
+          if (!slot || slot.kind === 'blank') continue;
+
+          // Only apply high zoom multiplier to the currently visible spread
+          const isActiveSpread = Math.abs(slotIdx - centerSlot) <= 1;
+          const desiredZoom = isActiveSpread ? Math.max(1, zoomLevel) : 1;
+          const targetDpr = Math.min(baseDpr * desiredZoom, 4.5);
+          const alreadyDpr = renderedDprRef.current.get(slotIdx) ?? 0;
+
+          if (alreadyDpr >= targetDpr - 0.15) continue;
+          if (renderControllersRef.current.has(slotIdx)) {
+            if (alreadyDpr > 0 && targetDpr > alreadyDpr + 0.25) {
+              // Cancel lower-res render in favor of sharper zoomed render
+              renderControllersRef.current.get(slotIdx)?.abort();
+              renderControllersRef.current.delete(slotIdx);
+            } else {
+              continue;
+            }
           }
-          const canvas = canvasesRef.current.get(pageNum);
+
+          const canvas = canvasesRef.current.get(slotIdx);
           if (!canvas) continue;
 
           const ctrl = new AbortController();
-          renderControllersRef.current.set(pageNum, ctrl);
+          renderControllersRef.current.set(slotIdx, ctrl);
 
-          void renderPageToCanvas(doc, pageNum, canvas, {
+          const cropHalf =
+            slot.kind === 'wide-left'
+              ? 'left'
+              : slot.kind === 'wide-right'
+                ? 'right'
+                : undefined;
+
+          void renderPageToCanvas(doc, slot.pdfPage, canvas, {
             targetWidth: targetW,
             targetHeight: targetH,
-            dpr: window.devicePixelRatio || 1,
+            dpr: baseDpr,
+            zoom: desiredZoom,
+            cropHalf,
+            cropTop: slot.kind === 'wide-left' || slot.kind === 'wide-right' ? slot.cropTop : 0,
+            cropBottom: slot.kind === 'wide-left' || slot.kind === 'wide-right' ? slot.cropBottom : 1,
             signal: ctrl.signal,
           })
-            .then(() => {
-              if (!ctrl.signal.aborted) {
-                renderedRef.current.add(pageNum);
-                placeholdersRef.current.get(pageNum)?.classList.add('hidden');
+            .then((usedDpr) => {
+              if (!ctrl.signal.aborted && usedDpr > 0) {
+                renderedDprRef.current.set(slotIdx, usedDpr);
+                placeholdersRef.current.get(slotIdx)?.classList.add('hidden');
               }
             })
             .catch(() => {
               // Ignore cancelled renders
             })
             .finally(() => {
-              if (renderControllersRef.current.get(pageNum) === ctrl) {
-                renderControllersRef.current.delete(pageNum);
+              if (renderControllersRef.current.get(slotIdx) === ctrl) {
+                renderControllersRef.current.delete(slotIdx);
               }
             });
         }
       },
-      [doc, pageCount]
+      [doc, slots]
     );
 
-    // Mount / rebuild StPageFlip cleanly when document or layout geometry changes
+    // Re-render visible spread at higher sharpness whenever zoom settles
+    useEffect(() => {
+      if (!pageFlipRef.current) return;
+      syncWindow(currentSlotRef.current, layout.pageWidth, layout.pageHeight, debouncedZoom);
+    }, [debouncedZoom, layout.pageWidth, layout.pageHeight, syncWindow]);
+
+    // Mount / rebuild StPageFlip cleanly when document, layout geometry, or smart slots change
     useEffect(() => {
       const host = hostRef.current;
-      if (!host) return;
+      if (!host || slots.length === 0) return;
 
-      // Clean up any previous instance
       for (const ctrl of renderControllersRef.current.values()) {
         ctrl.abort();
       }
       renderControllersRef.current.clear();
-      renderedRef.current.clear();
+      renderedDprRef.current.clear();
       canvasesRef.current.clear();
       placeholdersRef.current.clear();
 
@@ -253,31 +394,43 @@ export const FlipbookViewer = forwardRef<FlipbookViewerHandle, FlipbookViewerPro
       host.appendChild(container);
 
       const pageElements: HTMLElement[] = [];
-      for (let i = 1; i <= pageCount; i++) {
+      for (let i = 0; i < slots.length; i++) {
+        const slot = slots[i];
         const pageEl = document.createElement('div');
         pageEl.className = 'fb-page';
-        pageEl.dataset.pageNumber = String(i);
-        if (i === 1 || i === pageCount) {
+        if (slot.kind === 'blank') {
+          pageEl.classList.add('blank');
+        } else if (slot.kind === 'wide-left') {
+          pageEl.classList.add('wide-left');
+        } else if (slot.kind === 'wide-right') {
+          pageEl.classList.add('wide-right');
+        }
+        pageEl.dataset.slotIndex = String(i);
+        pageEl.dataset.pageNumber = String(slot.pdfPage);
+        if (i === 0 || i === slots.length - 1) {
           pageEl.dataset.density = 'soft';
         }
 
-        const placeholder = document.createElement('div');
-        placeholder.className = 'fb-page-placeholder';
-        placeholder.textContent = `Page ${i}`;
+        if (slot.kind !== 'blank') {
+          const placeholder = document.createElement('div');
+          placeholder.className = 'fb-page-placeholder';
+          placeholder.textContent = `Page ${slot.pdfPage}`;
 
-        const canvas = document.createElement('canvas');
-        canvas.setAttribute('aria-label', `Page ${i}`);
+          const canvas = document.createElement('canvas');
+          canvas.setAttribute('aria-label', `Page ${slot.pdfPage}`);
 
-        pageEl.appendChild(canvas);
-        pageEl.appendChild(placeholder);
+          pageEl.appendChild(canvas);
+          pageEl.appendChild(placeholder);
+          canvasesRef.current.set(i, canvas);
+          placeholdersRef.current.set(i, placeholder);
+        }
+
         container.appendChild(pageEl);
-
         pageElements.push(pageEl);
-        canvasesRef.current.set(i, canvas);
-        placeholdersRef.current.set(i, placeholder);
       }
 
-      const startIndex = Math.max(0, Math.min(pageCount - 1, currentPageRef.current - 1));
+      const startSlot = pdfPageToSlot.get(currentPdfPageRef.current) ?? 0;
+      currentSlotRef.current = startSlot;
 
       const pageFlip = new PageFlip(container, {
         width: layout.pageWidth,
@@ -289,9 +442,9 @@ export const FlipbookViewer = forwardRef<FlipbookViewerHandle, FlipbookViewerPro
         maxHeight: 2400,
         showCover: true,
         usePortrait: !layout.isDouble,
-        startPage: startIndex,
+        startPage: startSlot,
         drawShadow: true,
-        maxShadowOpacity: 0.48,
+        maxShadowOpacity: 0.45,
         flippingTime: 560,
         autoSize: false,
         mobileScrollSupport: false,
@@ -302,15 +455,17 @@ export const FlipbookViewer = forwardRef<FlipbookViewerHandle, FlipbookViewerPro
 
       pageFlip.loadFromHTML(pageElements);
       pageFlip.on('flip', (event: { data: number }) => {
-        const nextPage = Math.max(1, Math.min(pageCount, Number(event.data) + 1));
-        currentPageRef.current = nextPage;
-        onPageChange(nextPage);
+        const nextSlot = Math.max(0, Math.min(slots.length - 1, Number(event.data)));
+        currentSlotRef.current = nextSlot;
+        const nextPdfPage = slots[nextSlot]?.pdfPage ?? 1;
+        currentPdfPageRef.current = nextPdfPage;
+        onPageChange(nextPdfPage);
         onTurnSound?.();
-        syncWindow(nextPage, layout.pageWidth, layout.pageHeight);
+        syncWindow(nextSlot, layout.pageWidth, layout.pageHeight, debouncedZoom);
       });
 
       pageFlipRef.current = pageFlip;
-      syncWindow(currentPageRef.current, layout.pageWidth, layout.pageHeight);
+      syncWindow(startSlot, layout.pageWidth, layout.pageHeight, debouncedZoom);
 
       return () => {
         for (const ctrl of renderControllersRef.current.values()) {
@@ -322,7 +477,7 @@ export const FlipbookViewer = forwardRef<FlipbookViewerHandle, FlipbookViewerPro
         }
         canvasesRef.current.clear();
         placeholdersRef.current.clear();
-        renderedRef.current.clear();
+        renderedDprRef.current.clear();
         try {
           pageFlip.destroy();
         } catch {
@@ -333,7 +488,7 @@ export const FlipbookViewer = forwardRef<FlipbookViewerHandle, FlipbookViewerPro
         }
         host.innerHTML = '';
       };
-    }, [doc, pageCount, layout.pageWidth, layout.pageHeight, layout.isDouble, syncWindow, onPageChange, onTurnSound]);
+    }, [doc, slots, pdfPageToSlot, layout.pageWidth, layout.pageHeight, layout.isDouble, syncWindow, onPageChange, onTurnSound]);
 
     useImperativeHandle(
       ref,
@@ -346,20 +501,21 @@ export const FlipbookViewer = forwardRef<FlipbookViewerHandle, FlipbookViewerPro
         },
         turnToPage: (pageNumber: number) => {
           const clamped = Math.max(1, Math.min(pageCount, pageNumber));
-          currentPageRef.current = clamped;
+          currentPdfPageRef.current = clamped;
+          const targetSlot = pdfPageToSlot.get(clamped) ?? clamped - 1;
+          currentSlotRef.current = targetSlot;
           const pf = pageFlipRef.current;
           if (!pf) return;
-          const index = clamped - 1;
           try {
-            pf.flip(index);
+            pf.flip(targetSlot);
           } catch {
-            pf.turnToPage(index);
+            pf.turnToPage(targetSlot);
           }
           onPageChange(clamped);
-          syncWindow(clamped, layout.pageWidth, layout.pageHeight);
+          syncWindow(targetSlot, layout.pageWidth, layout.pageHeight, debouncedZoom);
         },
       }),
-      [pageCount, onPageChange, syncWindow, layout.pageWidth, layout.pageHeight]
+      [pageCount, pdfPageToSlot, onPageChange, syncWindow, layout.pageWidth, layout.pageHeight, debouncedZoom]
     );
 
     const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {

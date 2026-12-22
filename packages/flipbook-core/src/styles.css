@@ -364,6 +364,29 @@ button, input, select {
   );
 }
 
+/* Seamless full-width wide spreads (no center seam shadow/border) */
+.fb-page.wide-left,
+.fb-page.wide-right {
+  box-shadow: none;
+}
+
+.fb-page.wide-left::after,
+.fb-page.wide-right::after {
+  background: none;
+  opacity: 0;
+}
+
+/* Spacer slot when a portrait page stands solo before a wide spread */
+.fb-page.blank {
+  background: transparent;
+  box-shadow: none;
+  pointer-events: none;
+}
+
+.fb-page.blank::after {
+  display: none;
+}
+
 .fb-page-placeholder {
   position: absolute;
   inset: 0;
