@@ -159,6 +159,7 @@ export const FlipbookViewer = forwardRef<FlipbookViewerHandle, FlipbookViewerPro
     const currentPdfPageRef = useRef<number>(Math.max(1, Math.min(pageCount, initialPage)));
     const currentSlotRef = useRef<number>(0);
 
+    const [activeSlot, setActiveSlot] = useState<number>(0);
     const [pageInfos, setPageInfos] = useState<PageLayoutInfo[]>([]);
     const [layout, setLayout] = useState<ComputedLayout>(() => ({
       pageWidth: 460,
@@ -431,6 +432,7 @@ export const FlipbookViewer = forwardRef<FlipbookViewerHandle, FlipbookViewerPro
 
       const startSlot = pdfPageToSlot.get(currentPdfPageRef.current) ?? 0;
       currentSlotRef.current = startSlot;
+      setActiveSlot(startSlot);
 
       const pageFlip = new PageFlip(container, {
         width: layout.pageWidth,
@@ -457,6 +459,7 @@ export const FlipbookViewer = forwardRef<FlipbookViewerHandle, FlipbookViewerPro
       pageFlip.on('flip', (event: { data: number }) => {
         const nextSlot = Math.max(0, Math.min(slots.length - 1, Number(event.data)));
         currentSlotRef.current = nextSlot;
+        setActiveSlot(nextSlot);
         const nextPdfPage = slots[nextSlot]?.pdfPage ?? 1;
         currentPdfPageRef.current = nextPdfPage;
         onPageChange(nextPdfPage);
@@ -504,6 +507,7 @@ export const FlipbookViewer = forwardRef<FlipbookViewerHandle, FlipbookViewerPro
           currentPdfPageRef.current = clamped;
           const targetSlot = pdfPageToSlot.get(clamped) ?? clamped - 1;
           currentSlotRef.current = targetSlot;
+          setActiveSlot(targetSlot);
           const pf = pageFlipRef.current;
           if (!pf) return;
           try {
@@ -565,6 +569,31 @@ export const FlipbookViewer = forwardRef<FlipbookViewerHandle, FlipbookViewerPro
       onToggleZen();
     };
 
+    // Center solo pages (front cover, solo portrait page before a wide spread, or solo back cover)
+    const centerOffsetX = useMemo(() => {
+      if (!layout.isDouble || slots.length === 0) return 0;
+      // Slot 0 = front cover (rendered on the right half)
+      if (activeSlot === 0) {
+        return -layout.pageWidth / 2;
+      }
+      // In StPageFlip with showCover:true, left slot index is always odd
+      const leftIdx = activeSlot % 2 === 1 ? activeSlot : activeSlot - 1;
+      const rightIdx = leftIdx + 1;
+      const leftSlot = slots[leftIdx];
+      const rightSlot = slots[rightIdx];
+
+      const leftEmpty = !leftSlot || leftSlot.kind === 'blank';
+      const rightEmpty = !rightSlot || rightSlot.kind === 'blank';
+
+      if (!leftEmpty && rightEmpty) {
+        return layout.pageWidth / 2;
+      }
+      if (leftEmpty && !rightEmpty) {
+        return -layout.pageWidth / 2;
+      }
+      return 0;
+    }, [layout.isDouble, layout.pageWidth, slots, activeSlot]);
+
     return (
       <div
         ref={stageRef}
@@ -582,7 +611,13 @@ export const FlipbookViewer = forwardRef<FlipbookViewerHandle, FlipbookViewerPro
             transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
           }}
         >
-          <div ref={hostRef} className="fb-book-host" />
+          <div
+            ref={hostRef}
+            className="fb-book-host"
+            style={{
+              transform: centerOffsetX !== 0 ? `translateX(${centerOffsetX}px)` : undefined,
+            }}
+          />
         </div>
       </div>
     );

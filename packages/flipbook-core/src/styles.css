@@ -306,6 +306,8 @@ button, input, select {
   align-items: center;
   justify-content: center;
   filter: drop-shadow(0 28px 56px rgba(0, 0, 0, 0.5)) drop-shadow(0 8px 18px rgba(0, 0, 0, 0.32));
+  transition: transform 0.36s cubic-bezier(0.22, 0.61, 0.36, 1);
+  will-change: transform;
 }
 
 [data-theme="light"] .fb-shell:not(.zen) .fb-book-host {
